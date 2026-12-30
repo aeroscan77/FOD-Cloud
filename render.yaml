@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: fod-mavlink-relay
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: node link.js relay
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: SOURCE_KEY
+        generateValue: true
+      - key: GROUND_KEY
+        generateValue: true

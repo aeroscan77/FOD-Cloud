@@ -1,0 +1,1 @@
+{"name":"fod-link","private":true,"type":"module","dependencies":{"serialport":"^13.0.0","ws":"^8.23.4"}}
