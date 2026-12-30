@@ -3,6 +3,25 @@ import udp from 'node:dgram'
 import WebSocket,{WebSocketServer} from 'ws'
 import {SerialPort} from 'serialport'
 const [mode,arg]=process.argv.slice(2)
+// MAVLink common.xml: message id -> [CRC_EXTRA, base length, max length].
+// Permit only parameter reads and mission/fence/rally list and item reads.
+const reads=new Map([[20,[214,20,20]],[21,[159,2,2]],[40,[230,4,5]],[43,[132,2,3]],[51,[196,4,5]]])
+function allowed(b){
+ if(b.length<8||![253,254].includes(b[0]))return false
+ const v=b[0]===253,h=v?10:6,n=b[1]
+ if(!n||b.length!==h+n+2||(v&&b[2]!==0))return false
+ const id=v?b.readUIntLE(7,3):b[5],spec=reads.get(id)
+ if(!spec||n>spec[2]||(!v&&n!==spec[1]))return false
+ if(n>spec[1]&&b[h+spec[1]]>2)return false
+ let crc=65535
+ for(const x of [...b.subarray(1,-2),spec[0]]){
+  let t=x^(crc&255)
+  t^=(t<<4)&255
+  crc=(crc>>8)^(t<<8)^(t<<3)^(t>>4)
+ }
+ return b.readUInt16LE(h+n)===crc
+}
+
 const env=process.env
 const target=process.argv[4]||'127.0.0.1'
 const direct=mode==='direct'
@@ -19,7 +38,7 @@ for(const role of mode==='relay'?['source','ground']:[mode]){
 }
 if(mode==='relay'){
  if(token('source')===token('ground'))throw Error('Use separate keys')
- const server=http.createServer((req,res)=>res.end('FOD telemetry relay online'))
+ const server=http.createServer((req,res)=>res.end('FOD telemetry relay online - readback v2'))
  const wss=new WebSocketServer({noServer:true,maxPayload:4096})
  let source
  server.on('upgrade',(req,socket,head)=>{
@@ -32,6 +51,10 @@ if(mode==='relay'){
    if(role==='source'){source?.terminate();source=ws}
    ws.role=role
    ws.on('message',(data,binary)=>{
+    if(role==='ground'){
+     if(binary&&allowed(data)&&source?.readyState===1&&source.bufferedAmount<4096)source.send(data)
+     return
+    }
     if(ws!==source||!binary)return ws.terminate()
     for(const peer of wss.clients)if(peer.role==='ground'&&peer.readyState===1){
      if(peer.bufferedAmount>32768)peer.terminate()
@@ -59,6 +82,21 @@ if(mode==='relay'){
  if(!local&&!/^wss:\/\/[\w.-]+(:\d+)?$/.test(url))throw Error('Set RELAY to wss://hostname without trailing slash')
  let link,count=0,last=0
  const out=mode==='ground'?udp.createSocket('udp4'):null
+ let serial,requests=0,budget=100
+ setInterval(()=>budget=100,1000)
+ if(out){
+  out.bind(0,'127.0.0.1')
+  out.on('message',(b,r)=>{
+   if(r.address!=='127.0.0.1'||r.port!==Number(arg||14550)||link?.readyState!==1)return
+   while(b.length>=8){
+    if(![253,254].includes(b[0]))return
+    const size=b[1]+(b[0]===254?8:12+(b[2]&1)*13)
+    const frame=b.subarray(0,size)
+    if(allowed(frame)&&budget>0&&link.bufferedAmount<4096){budget--;link.send(frame);requests++}
+    b=b.subarray(size)
+   }
+  })
+ }
  function connect(){
   const ws=link=new WebSocket(url+'/'+mode,{headers:{Authorization:'Bearer '+token(mode)},handshakeTimeout:8000})
   let ping=Date.now()
@@ -67,6 +105,11 @@ if(mode==='relay'){
   ws.on('open',()=>console.log(mode,'connected'))
   ws.on('error',e=>console.error(e.message))
   ws.on('close',()=>{clearInterval(timer);console.log('Retrying');setTimeout(connect,3000)})
+  if(mode==='source')ws.on('message',(data,binary)=>{
+   if(binary&&allowed(data)&&serial?.isOpen&&serial.writableLength<4096&&budget>0){
+    budget--;serial.write(data);requests++
+   }
+  })
   if(out)ws.on('message',data=>{out.send(data,Number(arg||14550),'127.0.0.1');count++;last=Date.now()})
  }
  if(direct){
@@ -74,7 +117,7 @@ if(mode==='relay'){
   link={readyState:1,bufferedAmount:0,send:data=>socket.send(data,14550,target)}
   console.log('Sending UDP to',target,14550)
  }else connect()
- setInterval(()=>{console.log(mode,count,'frames in 5s',Date.now()-last>3000?'STALE':'live');count=0},5000)
+ setInterval(()=>{console.log(mode,count,'frames in 5s',Date.now()-last>3000?'STALE':'live','read requests',requests);count=0;requests=0},5000)
  if(!out&&arg==='udp'){ 
   const input=udp.createSocket('udp4')
   input.on('message',data=>{if(link.readyState===1&&data.length<=4096&&link.bufferedAmount<32768){link.send(data);count++;last=Date.now()}})
@@ -83,7 +126,7 @@ if(mode==='relay'){
   if(!arg)throw Error('Specify USB port')
   function open(){
    let buf=Buffer.alloc(0)
-   const port=new SerialPort({path:arg,baudRate:115200,autoOpen:false})
+   const port=serial=new SerialPort({path:arg,baudRate:115200,autoOpen:false})
    port.on('error',e=>console.error(e.message))
    port.once('close',()=>setTimeout(open,3000))
    port.open(err=>{if(err){console.error(err.message);setTimeout(open,3000)}})
@@ -101,6 +144,7 @@ if(mode==='relay'){
   open()
  }
 }
+
 
 
 
